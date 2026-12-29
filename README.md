@@ -7,7 +7,7 @@ SPDX-FileCopyrightText: 2025 The Linux Foundation
 
 <!-- prettier-ignore-start -->
 <!-- markdownlint-disable-next-line MD013 -->
-[![Linux Foundation](https://img.shields.io/badge/Linux-Foundation-blue)](https://linuxfoundation.org/) [![Source Code](https://img.shields.io/badge/GitHub-100000?logo=github&logoColor=white&color=blue)](https://github.com/lfreleng-actions/openstack-cron-action) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![pre-commit.ci status badge]][pre-commit.ci results page] [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lfreleng-actions/openstack-cron-action/badge)](https://scorecard.dev/viewer/?uri=github.com/lfreleng-actions/openstack-cron-action)
+[![Linux Foundation](https://img.shields.io/badge/Linux-Foundation-blue)](https://linuxfoundation.org/) [![Source Code](https://img.shields.io/badge/GitHub-100000?logo=github&logoColor=white&color=blue)](https://github.com/lfreleng-actions/openstack-cron-action) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lfreleng-actions/openstack-cron-action/badge)](https://scorecard.dev/viewer/?uri=github.com/lfreleng-actions/openstack-cron-action)
 <!-- prettier-ignore-end -->
 
 Automated cleanup of orphaned OpenStack cloud resources via GitHub Actions.
@@ -72,6 +72,7 @@ This action performs scheduled cleanup of orphaned resources in OpenStack clouds
     image_cleanup_age: '30'  # days
     port_cleanup_age: '30 minutes ago'
     python_version: '3.11'
+    lftools_version: '0.11.0'
     build_timeout: '10'  # minutes
 ```
 
@@ -113,7 +114,9 @@ This action performs scheduled cleanup of orphaned resources in OpenStack clouds
 |-------|-------------|---------|
 | `image_cleanup_age` | Age in days for image cleanup | `30` |
 | `port_cleanup_age` | Age for port cleanup | `30 minutes ago` |
+| `orphan_server_age` | Age in hours (1-8760) for orphaned stack/Packer server cleanup | `24` |
 | `python_version` | Python version to use | `3.11` |
+| `lftools_version` | Version of [lftools-uv](https://github.com/lfreleng-actions/lftools-uv) to install, as a plain version number, 0.11.0 or later; installed with its `pinned` extra | `0.11.0` |
 | `build_timeout` | Build timeout in minutes | `10` |
 
 #### Notification Parameters
@@ -254,21 +257,33 @@ jobs:
 
 ### 1. K8s Clusters (`cleanup_k8s_clusters`)
 
-- Identifies orphaned Kubernetes clusters
-- Checks Jenkins for active builds using the cluster
-- Removes clusters not in active use
+- Identifies orphaned Kubernetes clusters, with `lftools-uv openstack
+  cluster cleanup`
+- Checks Jenkins for active builds using the cluster, and deletes nothing
+  when it cannot read any one Jenkins
+- Removes clusters not in active use, keeping long-lived
+  `-managed-prod-k8s-` and `-managed-test-k8s-` clusters
+- A cluster cleanup error fails the action after the remaining cleanup
+  steps run, so the failure notification fires
 
 ### 2. Stacks (`cleanup_stacks`)
 
 - Identifies orphaned Heat stacks
 - Checks Jenkins for active builds using the stack
 - Removes stacks not in active use
+- A stack cleanup error fails the action after the remaining cleanup
+  steps run, so the failure notification fires
 
 ### 3. Servers (`cleanup_servers`)
 
 - Identifies orphaned server instances
 - Checks Jenkins for active minions
 - Removes servers not registered in Jenkins
+- Removes Heat stack servers (`<silo>-<n>-<n>-...`) that no existing
+  stack references (servers of failed stacks go with the stack
+  cleanup), and Packer build instances (`<distro>-<template>-<uuid>` with
+  server metadata `ci_managed=yes`), once older than
+  `orphan_server_age` hours
 
 ### 4. Ports (`cleanup_ports`)
 
@@ -295,14 +310,24 @@ jobs:
 - OpenStack cloud with API access
 - Valid `clouds.yaml` configuration
 - Python 3.11+ (automatically installed)
+- [lftools-uv](https://github.com/lfreleng-actions/lftools-uv)
+  (automatically installed with `uv`, in an environment of its own, so its
+  dependencies cannot clash with the packages below). The action installs it
+  with its `pinned` extra, which names the exact version lftools-uv's lock file
+  records for every dependency, so each run gets the same dependencies until
+  `lftools_version` changes. The action refuses an `lftools_version` older
+  than 0.11.0, the first release with that extra
 - Dependencies (automatically installed):
-  - `lftools[openstack]`
   - `python-openstackclient`
   - `python-heatclient`
   - `python-magnumclient`
   - `kubernetes`
   - `niet`
   - `yq`
+  - `openstacksdk`, any release except 4.23.0, which ships without its data
+    files ([bug 2175057](https://bugs.launchpad.net/openstacksdk/+bug/2175057));
+    the action excludes it from this install, and the `pinned` extra fixes the
+    version lftools-uv gets
 
 ## Jenkins Integration
 
@@ -314,6 +339,8 @@ When you set `jenkins_urls`, the action will:
 4. Clean up truly orphaned resources
 
 This prevents accidental deletion of resources needed by running jobs.
+Without `jenkins_urls`, server cleanup skips Jenkins minions and Heat
+stack servers; it still removes orphaned Packer build instances.
 
 ## Best Practices for Reusability
 
@@ -421,7 +448,7 @@ Apache-2.0 - See [LICENSE](LICENSE) for details.
 ## Related
 
 - [packer-build-action](../packer-build-action/) - Build OpenStack images
-- [lftools Documentation](https://docs.releng.linuxfoundation.org/projects/lftools/)
+- [lftools-uv](https://github.com/lfreleng-actions/lftools-uv)
 - [OpenStack CLI](https://docs.openstack.org/python-openstackclient/latest/)
 
 ---
@@ -504,6 +531,3 @@ GitHub Actions UI:
 
 **Total Resources Cleaned**: 19
 ```
-
-[pre-commit.ci results page]: https://results.pre-commit.ci/latest/github/lfreleng-actions/openstack-cron-action/main
-[pre-commit.ci status badge]: https://results.pre-commit.ci/badge/github/lfreleng-actions/openstack-cron-action/main.svg

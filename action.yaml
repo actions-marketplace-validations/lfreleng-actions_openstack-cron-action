@@ -71,6 +71,13 @@ inputs:
     required: false
     default: 'true'
 
+  orphan_server_age:
+    description: >-
+      Age in hours before orphaned Heat stack servers and Packer build
+      instances are removed, from 1 to 8760 (default: 24)
+    required: false
+    default: '24'
+
   cleanup_ports:
     description: 'Enable port cleanup'
     required: false
@@ -112,6 +119,13 @@ inputs:
     description: 'Python version to use'
     required: false
     default: '3.11'
+
+  lftools_version:
+    description: >
+      Version of lftools-uv to install, as a plain version number; 0.11.0
+      or later, installed with the dependency versions its pinned extra names
+    required: false
+    default: '0.11.0'
 
   # Timeouts
   build_timeout:
@@ -163,6 +177,7 @@ runs:
         INPUT_OPENSTACK_CLOUD: ${{ inputs.openstack_cloud }}
         INPUT_CLOUDS_YAML: ${{ inputs.clouds_yaml }}
         INPUT_OPENSTACK_AUTH_URL: ${{ inputs.openstack_auth_url }}
+        INPUT_LFTOOLS_VERSION: ${{ inputs.lftools_version }}
       run: |
         if [[ -z "$INPUT_OPENSTACK_CLOUD" ]]; then
           echo "❌ Error: openstack_cloud is required"
@@ -178,11 +193,46 @@ runs:
           exit 1
         fi
 
+        # Becomes part of a package specifier: accept a plain version only
+        if [[ ! "$INPUT_LFTOOLS_VERSION" =~ ^[0-9]+(\.[0-9]+)*([a-z]+[0-9]+)?$ ]]; then
+          echo "❌ Error: lftools_version must be a plain version, such as 0.11.0"
+          exit 1
+        fi
+
+        # Older releases lack the pinned extra; uv installs them without it,
+        # warning only, so their dependencies would float. Compare each
+        # release number in turn, and count a pre-release as older than its
+        # release, as Python packaging does; a post-release (post, rev or r)
+        # is newer than its release.
+        release="${INPUT_LFTOOLS_VERSION%%[a-z]*}"
+        suffix="${INPUT_LFTOOLS_VERSION#"$release"}"
+        IFS=. read -ra have <<< "$release"
+        need=(0 11 0)
+        order=0
+        count=$(( ${#have[@]} > ${#need[@]} ? ${#have[@]} : ${#need[@]} ))
+        for (( i = 0; i < count; i++ )); do
+          a=$(( 10#${have[i]:-0} ))
+          b=${need[i]:-0}
+          if (( a != b )); then
+            order=$(( a > b ? 1 : -1 ))
+            break
+          fi
+        done
+        if (( order == 0 )) && [[ -n "$suffix" ]] && \
+           [[ ! "$suffix" =~ ^(post|rev|r)[0-9]+$ ]]; then
+          order=-1
+        fi
+        if (( order < 0 )); then
+          echo "❌ Error: lftools_version must be 0.11.0 or later, the first" \
+            "lftools-uv release with the pinned extra"
+          exit 1
+        fi
+
         echo "✅ Input validation passed"
 
     - name: Setup Python
       # yamllint disable-line rule:line-length
-      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python_version }}
 
@@ -191,16 +241,70 @@ runs:
       run: |
         echo "📦 Installing OpenStack dependencies..."
         pip install --upgrade pip --quiet
+        # openstacksdk 4.23.0 ships without its data files, so it cannot
+        # load a cloud configuration:
+        # https://bugs.launchpad.net/openstacksdk/+bug/2175057
         pip install --quiet \
-          "lftools[openstack]" \
           python-openstackclient \
           python-heatclient \
           python-magnumclient \
           kubernetes \
           niet \
-          yq
+          yq \
+          'openstacksdk!=4.23.0'
 
         echo "✅ Dependencies installed"
+
+    # With UV_NO_MODIFY_PATH set, setup-uv leaves its uv off PATH, and the
+    # later steps would run whichever uv the caller's PATH holds instead
+    - name: Refuse an inherited UV_NO_MODIFY_PATH
+      shell: bash
+      run: |
+        if [[ -n "${UV_NO_MODIFY_PATH+set}" ]]; then
+          echo "❌ Error: UV_NO_MODIFY_PATH is set; unset it before" \
+            "calling this action"
+          exit 1
+        fi
+
+    - name: Install uv
+      # yamllint disable-line rule:line-length
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      env:
+        # Invalid on purpose: uv then refuses to look up an interpreter,
+        # so neither the caller's PATH nor its uv settings choose one
+        UV_PYTHON_PREFERENCE: none
+        UV_PYTHON_ARCH: ''
+        UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/openstack-cron-action/python
+      with:
+        # Keep setup-uv from reading a uv version from the caller's files
+        working-directory: ${{ github.action_path }}
+        # A restored cache would feed the tool that deletes cloud resources
+        enable-cache: false
+        # Kept apart from the lftools-uv bin directory, which stays off PATH
+        tool-bin-dir: ${{ runner.temp }}/openstack-cron-action/uv-bin
+
+    # lftools-uv gets an environment of its own, so its dependencies cannot
+    # clash with the OpenStack clients above or with the caller's packages
+    - name: Install lftools-uv
+      id: lftools-uv
+      shell: bash
+      env:
+        LFTOOLS_UV_VERSION: ${{ inputs.lftools_version }}
+        UV_NO_CONFIG: '1'
+        UV_TOOL_DIR: ${{ runner.temp }}/openstack-cron-action/tools
+        UV_TOOL_BIN_DIR: ${{ runner.temp }}/openstack-cron-action/bin
+        UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/openstack-cron-action/python
+      run: |
+        echo "📦 Installing lftools-uv ${LFTOOLS_UV_VERSION}..."
+        # The pinned extra names the exact version lftools-uv's lock file
+        # records for each dependency, so a new upstream release cannot
+        # reach the cleanup until lftools_version changes
+        uv tool install --quiet --python 3.12 \
+          "lftools-uv[pinned]==${LFTOOLS_UV_VERSION}"
+        "$UV_TOOL_BIN_DIR/lftools-uv" --version
+        # Handed to the steps that run it, rather than added to the caller's PATH
+        echo "path=$UV_TOOL_BIN_DIR/lftools-uv" >> "$GITHUB_OUTPUT"
+        echo "✅ lftools-uv installed"
 
     - name: Configure OpenStack credentials
       shell: bash
@@ -233,7 +337,7 @@ runs:
           username="$INPUT_OPENSTACK_USERNAME"
 
           # Decode password if base64 encoded (silent for security)
-          password="$INPUT_OPENSTACK_PASSWORD"
+          password=$INPUT_OPENSTACK_PASSWORD
           if printf '%s' "$password" | base64 -d &> /dev/null; then
             password=$(printf '%s' "$password" | base64 -d)
           fi
@@ -284,6 +388,7 @@ runs:
       env:
         OS_CLOUD: ${{ inputs.openstack_cloud }}
         JENKINS_URLS: ${{ inputs.jenkins_urls }}
+        LFTOOLS_UV: ${{ steps.lftools-uv.outputs.path }}
         DEBUG: ${{ inputs.enable_debug }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
@@ -297,6 +402,7 @@ runs:
       env:
         OS_CLOUD: ${{ inputs.openstack_cloud }}
         JENKINS_URLS: ${{ inputs.jenkins_urls }}
+        LFTOOLS_UV: ${{ steps.lftools-uv.outputs.path }}
         DEBUG: ${{ inputs.enable_debug }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
@@ -310,6 +416,7 @@ runs:
       env:
         OS_CLOUD: ${{ inputs.openstack_cloud }}
         JENKINS_URLS: ${{ inputs.jenkins_urls }}
+        ORPHAN_SERVER_AGE_HOURS: ${{ inputs.orphan_server_age }}
         DEBUG: ${{ inputs.enable_debug }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
@@ -359,6 +466,7 @@ runs:
       env:
         OS_CLOUD: ${{ inputs.openstack_cloud }}
         OS_IMAGE_CLEANUP_AGE: ${{ inputs.image_cleanup_age }}
+        LFTOOLS_UV: ${{ steps.lftools-uv.outputs.path }}
         DEBUG: ${{ inputs.enable_debug }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
@@ -395,6 +503,8 @@ runs:
         STEP_PROTECTED_COUNT: ${{ steps.protect-images.outputs.protected_count || '0' }}
         STEP_IMAGES_COUNT: ${{ steps.cleanup-images.outputs.deleted_count || '0' }}
         STEP_SMART_UNPROTECTED: ${{ steps.cleanup-images-smart.outputs.unprotected_count || '0' }}
+        STEP_STACKS_FAILED: ${{ steps.cleanup-stacks.outputs.failed || 'false' }}
+        STEP_K8S_FAILED: ${{ steps.cleanup-k8s.outputs.failed || 'false' }}
       run: |
         # Collect outputs from all steps
         k8s_count="${STEP_K8S_COUNT:-0}"
@@ -410,12 +520,27 @@ runs:
         sum2=$((ports_count + volumes_count + images_count))
         total=$((sum1 + sum2))
 
+        if [[ "$STEP_STACKS_FAILED" == "true" ]] && \
+           [[ "$STEP_K8S_FAILED" == "true" ]]; then
+          status_line="❌ K8s cluster and stack cleanup failed"
+          status="failure"
+        elif [[ "$STEP_STACKS_FAILED" == "true" ]]; then
+          status_line="❌ Stack cleanup failed"
+          status="failure"
+        elif [[ "$STEP_K8S_FAILED" == "true" ]]; then
+          status_line="❌ K8s cluster cleanup failed"
+          status="failure"
+        else
+          status_line="✅ Completed"
+          status="success"
+        fi
+
         # Generate summary for GitHub Actions UI
         {
           echo "### 🧹 OpenStack Cleanup Summary"
           echo ""
           echo "**Cloud**: $INPUT_OPENSTACK_CLOUD"
-          echo "**Status**: ✅ Completed"
+          echo "**Status**: ${status_line}"
           echo "**Timestamp**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           echo ""
           echo "#### Resources Cleaned"
@@ -436,4 +561,21 @@ runs:
         # Set outputs
         echo "summary=Cleaned ${total} resources" >> "$GITHUB_OUTPUT"
         echo "resources_cleaned=${total}" >> "$GITHUB_OUTPUT"
-        echo "status=success" >> "$GITHUB_OUTPUT"
+        echo "status=${status}" >> "$GITHUB_OUTPUT"
+
+    - name: Fail on cleanup errors
+      if: >-
+        ${{ always() && (steps.cleanup-stacks.outputs.failed == 'true'
+        || steps.cleanup-k8s.outputs.failed == 'true') }}
+      shell: bash
+      env:
+        STEP_STACKS_FAILED: ${{ steps.cleanup-stacks.outputs.failed || 'false' }}
+        STEP_K8S_FAILED: ${{ steps.cleanup-k8s.outputs.failed || 'false' }}
+      run: |
+        if [[ "$STEP_K8S_FAILED" == "true" ]]; then
+          echo "::error::K8s cluster cleanup failed; see the Cleanup K8s Clusters step log"
+        fi
+        if [[ "$STEP_STACKS_FAILED" == "true" ]]; then
+          echo "::error::Stack cleanup failed; see the Cleanup Stacks step log"
+        fi
+        exit 1
